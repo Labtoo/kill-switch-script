@@ -1,0 +1,6 @@
+# Создаются setup.sh на машине пользователя
+/on
+/off
+/uninstall
+/backup/
+/logs/

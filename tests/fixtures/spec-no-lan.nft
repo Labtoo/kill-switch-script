@@ -1,0 +1,42 @@
+table inet vpn_killswitch
+delete table inet vpn_killswitch
+
+table inet vpn_killswitch {
+    set vpn_servers { type ipv4_addr; elements = { 203.0.113.5 } }   # gateway всех L2TP-подключений
+
+    chain output {
+        type filter hook output priority -200; policy drop;
+
+        oifname "lo" accept
+
+        # туннель L2TP (pppd создаёт ppp0, ppp1, ...)
+        oifname "ppp*" accept
+
+        # VPN-сервер: весь трафик. IPsec использует UDP 500 (IKE), UDP 4500 (NAT-T) и ESP,
+        # L2TP внутри IPsec — UDP 1701. Проще и надёжнее разрешить серверу всё.
+        ip daddr @vpn_servers accept
+
+        # получение адреса от роутера (DHCP), иначе через время пропадёт сеть
+        udp sport 68  udp dport 67  accept
+        udp sport 546 udp dport 547 accept
+
+        # служебный IPv6 локального сегмента (обнаружение соседей и роутера)
+        icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+        # ALLOW_INBOUND=yes: только ответы на соединения, открытые К этому компьютеру.
+        # Соединения, начатые с компьютера, этим правилом НЕ пропускаются.
+        ct direction reply accept
+
+    }
+
+    # BLOCK_FORWARD=yes
+    chain forward {
+        type filter hook forward priority -200; policy drop;
+        oifname "ppp*" accept
+        iifname "ppp*" accept
+        # трафик внутри локальных bridge (Docker включает br_netfilter)
+        iifname "docker0" oifname "docker0" accept
+        iifname "br-*"    oifname "br-*"    accept
+        iifname "virbr*"  oifname "virbr*"  accept
+    }
+}
