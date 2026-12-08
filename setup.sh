@@ -19,7 +19,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 KS_SCRIPT="setup"
-KS_VERSION="1"
+KS_VERSION="2"
 TABLE="vpn_killswitch"
 RULES_DIR="/etc/vpn-killswitch"
 RULES_FILE="/etc/vpn-killswitch/rules.nft"
@@ -117,14 +117,28 @@ ks_chown_log() {
     chown -h "$KS_LOG_UID:$KS_LOG_GID" -- "$@" 2>/dev/null || true
 }
 
-# Открытый дескриптор $1 — обычный файл с одной ссылкой, владелец — пользователь
-# или root. Защита от подмены файла журнала ссылкой (root пишет в папку пользователя).
-ks_fd_is_safe() {
-    local info
-    info=$(stat -L -c '%F|%h|%u' -- "/proc/self/fd/$1" 2>/dev/null) || return 1
+# Открытый дескриптор $1 — именно файл $2 (полный путь без ссылок): обычный файл с
+# одной жёсткой ссылкой. Печатает «владелец|размер». Root пишет в папку пользователя,
+# и между проверкой и открытием файл или папку могли подменить ссылкой на системный
+# файл. Поэтому сверяется путь, который ядро сообщает для уже открытого дескриптора.
+ks_fd_check() {
+    local info real
+    real=$(readlink -- "/proc/self/fd/$1" 2>/dev/null) || return 1
+    if [[ $real != "$2" ]]; then return 1; fi
+    info=$(stat -L -c '%F|%h|%u|%s' -- "/proc/self/fd/$1" 2>/dev/null) || return 1
     case $info in
-        "regular file|1|$KS_LOG_UID"|"regular empty file|1|$KS_LOG_UID") return 0 ;;
-        "regular file|1|0"|"regular empty file|1|0") return 0 ;;
+        "regular file|1|"*|"regular empty file|1|"*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "${info#*|*|}"
+}
+
+# Дескриптор журнала безопасен: ks_fd_check и владелец — пользователь или root.
+ks_fd_is_safe() {
+    local st
+    st=$(ks_fd_check "$1" "$2") || return 1
+    case ${st%%|*} in
+        "$KS_LOG_UID"|0) return 0 ;;
     esac
     return 1
 }
@@ -135,7 +149,7 @@ ks_open_safe() {
     if [[ -L $2 || ( -e $2 && ! -f $2 ) ]]; then return 1; fi
     if [[ ! -e $2 ]]; then new=1; fi
     { exec {_ks_fd}>>"$2"; } 2>/dev/null || return 1
-    if ! ks_fd_is_safe "$_ks_fd"; then
+    if ! ks_fd_is_safe "$_ks_fd" "$2"; then
         exec {_ks_fd}>&-
         return 1
     fi
@@ -504,8 +518,11 @@ KS_VPN_NAMES=()
 KS_VPN_UUIDS=()
 KS_VPN_GWS=()
 KS_PPPOE_NAMES=()
+KS_MODEM_NAMES=()
 KS_L2TP_TOTAL=0
 KS_GW=""
+KS_IPSEC=""
+KS_SYS_NET="/sys/class/net"
 
 ks_nm_available() {
     local r
@@ -533,27 +550,73 @@ ks_is_ipv4() {
     return 0
 }
 
-# Только значение gateway из vpn.data. Трассировка на это время выключена,
-# остальное содержимое vpn.data никуда не сохраняется и не выводится.
+# Только значения gateway и ipsec-enabled из vpn.data. Трассировка на это время
+# выключена, остальное содержимое vpn.data никуда не сохраняется и не выводится.
 ks_nm_gateway() {
-    local had_x=0
+    local had_x=0 out
     if [[ $- == *x* ]]; then had_x=1; fi
     set +x
-    KS_GW=$(timeout 10 nmcli -g vpn.data connection show "$1" 2>/dev/null | awk '
+    out=$(timeout 10 nmcli -g vpn.data connection show "$1" 2>/dev/null | awk '
+        function val(p, key) {
+            sub("^[ \t]*" key "[ \t]*=[ \t]*", "", p)
+            sub(/[ \t]+$/, "", p)
+            return p
+        }
         {
             n = split($0, parts, /, /)
             for (i = 1; i <= n; i++) {
                 p = parts[i]
-                if (!found && p ~ /^[ \t]*gateway[ \t]*=/) {
-                    sub(/^[ \t]*gateway[ \t]*=[ \t]*/, "", p)
-                    sub(/[ \t]+$/, "", p)
-                    gw = p
-                    found = 1
-                }
+                if (!fgw && p ~ /^[ \t]*gateway[ \t]*=/) { gw = val(p, "gateway"); fgw = 1 }
+                if (!fip && p ~ /^[ \t]*ipsec-enabled[ \t]*=/) { ip = val(p, "ipsec-enabled"); fip = 1 }
             }
         }
-        END { print gw }') || KS_GW=""
+        END { print gw "|" ip }') || out=""
+    KS_GW=${out%%|*}
+    KS_IPSEC=${out#*|}
+    if [[ $out != *"|"* ]]; then KS_IPSEC=""; fi
     if (( had_x )); then set -x; fi
+    return 0
+}
+
+# Адрес сервера не может быть служебным: 0.x, 127.x (сам компьютер), 224+ (групповые).
+ks_gw_usable() {
+    local first=${1%%.*}
+    (( 10#$first != 0 && 10#$first != 127 && 10#$first < 224 ))
+}
+
+# Сетевые соединения типа ppp (такие создаёт и VPN L2TP) — имена через пробел.
+ks_ppp_ifaces() {
+    local f t
+    for f in "$KS_SYS_NET"/*/type; do
+        [[ -r $f ]] || continue
+        t=$(<"$f") || continue
+        if [[ $t == 512 ]]; then
+            f=${f%/type}
+            printf '%s\n' "${f##*/}"
+        fi
+    done
+    return 0
+}
+
+# Число активных VPN-подключений любого типа, в том числе ещё подключающихся.
+ks_active_vpn_count() {
+    local out
+    out=$(timeout 10 nmcli -t -f TYPE connection show --active 2>/dev/null) || out=""
+    grep -c '^vpn$' <<<"$out" || true
+}
+
+# Предупредить, если соединений ppp больше, чем активных VPN: значит, есть чужое
+# (модем, PPPoE вне NetworkManager), и правило «ppp*» пропускает через него интернет
+# мимо VPN. Ничего не блокирует.
+ks_warn_foreign_ppp() {
+    local -a ifs
+    local nvpn
+    mapfile -t ifs < <(ks_ppp_ifaces)
+    nvpn=$(ks_active_vpn_count)
+    ks_log INFO "соединения ppp: ${ifs[*]:-нет}; активных VPN: $nvpn"
+    if (( ${#ifs[@]} > nvpn )); then
+        ks_warn "Соединений вида ppp (${ifs[*]}) больше, чем включённых VPN. Если среди них модем или другое подключение к интернету, интернет через него идёт мимо VPN, и защита это не перекрывает. Если VPN прямо сейчас подключается, это предупреждение можно не учитывать."
+    fi
     return 0
 }
 
@@ -564,6 +627,7 @@ ks_nm_scan() {
     KS_VPN_UUIDS=()
     KS_VPN_GWS=()
     KS_PPPOE_NAMES=()
+    KS_MODEM_NAMES=()
     KS_L2TP_TOTAL=0
     if ! list=$(timeout 20 nmcli -t -f NAME,UUID,TYPE connection show 2>/dev/null); then
         KS_LAST_OUT="nmcli connection show завершилась с ошибкой"
@@ -586,6 +650,11 @@ ks_nm_scan() {
                 ks_log INFO "найдено подключение PPPoE: $name"
                 continue
                 ;;
+            gsm|cdma|bluetooth)
+                KS_MODEM_NAMES+=("$name")
+                ks_log INFO "найдено подключение через модем: $name ($type)"
+                continue
+                ;;
             vpn) ;;
             *)
                 ks_log INFO "пропущено: $name ($type) — не L2TP"
@@ -599,11 +668,16 @@ ks_nm_scan() {
         fi
         KS_L2TP_TOTAL=$(( KS_L2TP_TOTAL + 1 ))
         ks_nm_gateway "$uuid"
-        if ks_is_ipv4 "$KS_GW"; then
+        if ks_is_ipv4 "$KS_GW" && ks_gw_usable "$KS_GW"; then
             KS_VPN_NAMES+=("$name")
             KS_VPN_UUIDS+=("$uuid")
             KS_VPN_GWS+=("$KS_GW")
-            ks_log INFO "Найден VPN: $name (l2tp), сервер $KS_GW"
+            ks_log INFO "Найден VPN: $name (l2tp), сервер $KS_GW, IPsec: ${KS_IPSEC:-не указан}"
+            if [[ $KS_IPSEC != yes ]]; then
+                ks_warn "VPN-подключение «$name» работает без шифрования (IPsec выключен). Защита от утечек работает, но провайдер может видеть, какие сайты вы открываете. Если сервер поддерживает IPsec, включите его в настройках VPN."
+            fi
+        elif ks_is_ipv4 "$KS_GW"; then
+            ks_warn "VPN-подключение «$name»: адрес сервера $KS_GW служебный, так не бывает — такое подключение будет пропущено."
         elif [[ -z $KS_GW ]]; then
             ks_warn "VPN-подключение «$name»: не указан адрес сервера — такое подключение не поддерживается и будет пропущено."
         else
@@ -611,6 +685,7 @@ ks_nm_scan() {
         fi
     done <<<"$list"
     KS_GW=""
+    KS_IPSEC=""
     return 0
 }
 
@@ -661,8 +736,10 @@ table inet $TABLE {
         # туннель L2TP (pppd создаёт ppp0, ppp1, ...)
         oifname "ppp*" accept
 
-        # VPN-сервер: весь трафик (IPsec: UDP 500, 4500, ESP; L2TP: UDP 1701)
-        ip daddr @vpn_servers accept
+        # VPN-сервер: только само подключение VPN (IPsec: UDP 500, 4500, ESP; L2TP: UDP 1701).
+        # Остальное к серверу (например, DNS по его внешнему адресу) шло бы мимо туннеля.
+        ip daddr @vpn_servers udp dport { 500, 4500, 1701 } accept
+        ip daddr @vpn_servers meta l4proto esp accept
 
         # получение адреса от роутера (DHCP)
         udp sport 68 udp dport 67 accept
@@ -686,7 +763,8 @@ EOF
         ip daddr { $lan4 } tcp dport { 53, 853 } drop
         ip6 daddr { $lan6 } udp dport { 53, 853 } drop
         ip6 daddr { $lan6 } tcp dport { 53, 853 } drop
-        ip daddr { $lan4, 224.0.0.0/4, 255.255.255.255 } accept
+        # групповые адреса только локальные: 224.0.0.x (mDNS, IGMP) и 239.x (SSDP, DLNA)
+        ip daddr { $lan4, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 } accept
         ip6 daddr { $lan6, ff02::/16 } accept
 EOF
     fi
@@ -982,6 +1060,7 @@ main() {
         on_fail "Ни у одного VPN-подключения L2TP адрес сервера не записан цифрами. Защита не изменена."
     fi
     servers=$(printf '%s\n' "${KS_VPN_GWS[@]}" | sort -u | ks_join ', ')
+    ks_warn_foreign_ppp
 
     ks_tmp tmp
     ks_gen_rules "${KS_VPN_GWS[@]}" >"$tmp"
@@ -1205,7 +1284,7 @@ eval "$KS_LIB_ROLLBACK"
 KS_PRIORITY="-199"
 
 ALLOW_LAN=yes
-ALLOW_INBOUND=yes
+ALLOW_INBOUND=no     # с версии 2; было yes — см. CHANGELOG.md
 BLOCK_FORWARD=yes
 
 SETUP_CHECK=0
@@ -1231,7 +1310,8 @@ setup_usage() {
 
 Для опытных пользователей (обычно не нужно):
   --no-lan              при включённой защите запретить и домашнюю сеть (принтер, роутер)
-  --no-inbound          запретить ответы на входящие подключения
+  --allow-inbound       разрешить ответы на подключения из интернета к этому компьютеру
+                        мимо VPN (по умолчанию запрещены; --no-inbound — то же, что умолчание)
   --no-block-forward    не блокировать трафик контейнеров и виртуальных машин
 EOT
 }
@@ -1311,24 +1391,60 @@ setup_manifest_add() {
 # setup_install_file ПУТЬ ПРАВА КОМАНДА [аргументы]: вывод команды атомарно
 # записывается в файл root:root. Генерация идёт без трассировки (иначе в trace/
 # попадал бы весь текст библиотек).
+# Временный файл лежит рядом с целью, то есть, возможно, в папке пользователя. Его
+# могли подменить ссылкой на системный файл, поэтому он открывается дозаписью (без
+# обрезки), проверяется через ks_fd_check (тот самый пустой файл root) и только потом
+# заполняется; права меняются через открытый дескриптор, а не по имени.
 setup_install_file() {
-    local path=$1 mode=$2 tmp content had_x=0 nlines
-    shift 2
-    ks_tmp tmp -- "$(dirname -- "$path")/.ks-new.XXXXXX"
-    KS_LAST_OUT=""
+    local had_x=0 rc=0
     if [[ $- == *x* ]]; then had_x=1; set +x; fi
-    content=$("$@")
+    setup_install_file_quiet "$@" || rc=$?
+    if (( had_x )); then set -x; fi
+    return "$rc"
+}
+
+# Без трассировки и без set -e (вызывается через ||): каждая ошибка проверяется явно.
+setup_install_file_quiet() {
+    local path=$1 mode=$2 tmp="" content nlines fd st
+    shift 2
+    KS_LAST_OUT=""
+    if ! ks_tmp tmp -- "$(dirname -- "$path")/.ks-new.XXXXXX"; then
+        KS_LAST_OUT="не удалось создать временный файл рядом с $path"
+        ks_log CMD "запись файла $path → ошибка"
+        return 1
+    fi
+    if ! content=$("$@"); then
+        KS_LAST_OUT="не удалось сгенерировать содержимое $path"
+        ks_log CMD "запись файла $path → ошибка"
+        return 1
+    fi
     nlines=$(printf '%s\n' "$content" | wc -l)
-    if ! { printf '%s\n' "$content" >"$tmp"; } 2>/dev/null; then
-        if (( had_x )); then set -x; fi
+    if ! { exec {fd}>>"$tmp"; } 2>/dev/null; then
+        KS_LAST_OUT="не удалось открыть временный файл $tmp"
+        ks_log CMD "запись файла $path → ошибка"
+        return 1
+    fi
+    st=$(ks_fd_check "$fd" "$tmp") || st="?"
+    if [[ $st != "0|0" ]]; then
+        exec {fd}>&-
+        KS_LAST_OUT="временный файл $tmp подменён (ожидался пустой файл root, получено: $st)"
+        ks_log CMD "запись файла $path → ошибка"
+        return 1
+    fi
+    if ! { printf '%s\n' "$content" >&"$fd"; } 2>/dev/null; then
+        exec {fd}>&-
         KS_LAST_OUT="не удалось записать временный файл $tmp"
         ks_log CMD "запись файла $path → ошибка"
         return 1
     fi
-    if (( had_x )); then set -x; fi
     ks_log CMD "запись файла $tmp ($nlines строк) → код 0"
-    ks_run chown root:root -- "$tmp"
-    ks_run chmod "$mode" -- "$tmp"
+    # группа может быть не root, если у папки стоит setgid
+    if ! { ks_run chown root:root -- "/proc/self/fd/$fd" &&
+           ks_run chmod "$mode" -- "/proc/self/fd/$fd"; }; then
+        exec {fd}>&-
+        return 1
+    fi
+    exec {fd}>&-
     ks_run mv -f -- "$tmp" "$path"
 }
 
@@ -1385,15 +1501,17 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target
 After=local-fs.target nftables.service
-# если кто-то перезапустит nftables.service (его конфиг может содержать flush ruleset),
-# юнит перезапустится следом и заново загрузит правила
+# если кто-то перезапустит или перечитает nftables.service (его конфиг начинается
+# с flush ruleset), юнит следом заново загрузит правила
 PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 ConditionPathExists=$RULES_FILE
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=$1 -f $RULES_FILE
+ExecReload=$1 -f $RULES_FILE
 # ExecStop намеренно отсутствует
 
 [Install]
@@ -1410,9 +1528,10 @@ setup_check_leftovers() {
         found+=("правила файрвола: таблица inet $TABLE")
         how+=("sudo nft delete table inet $TABLE")
     fi
+    # ${UNIT_FILE%/*} = /etc/systemd/system (в тестах — папка песочницы)
     for u in vpn-killswitch.service vpn-killswitch-boot.service; do
         local this=0
-        for d in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system; do
+        for d in "${UNIT_FILE%/*}" /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system; do
             if [[ -e $d/$u || -L $d/$u ]]; then
                 found+=("системный файл $d/$u")
                 if (( this == 0 )); then how+=("sudo systemctl disable $u"); fi
@@ -1420,7 +1539,7 @@ setup_check_leftovers() {
                 this=1
             fi
         done
-        for f in /etc/systemd/system/*.wants/"$u"; do
+        for f in "${UNIT_FILE%/*}"/*.wants/"$u"; do
             if [[ -e $f || -L $f ]]; then
                 found+=("ссылка автозапуска $f")
                 if (( this == 0 )); then how+=("sudo rm -f $f"); fi
@@ -1509,6 +1628,13 @@ setup_checks() {
     fi
     ks_log INFO "проверка 9: подключений PPPoE нет → ок"
 
+    # 9a. Модемы (мобильный интернет, Bluetooth): старые модемы создают соединение ppp,
+    # как VPN. Только предупреждение — современные модемы так не делают.
+    for i in "${!KS_MODEM_NAMES[@]}"; do
+        ks_warn "Найдено подключение через модем «${KS_MODEM_NAMES[i]}». Если модем создаёт такое же соединение, как VPN (ppp), то интернет через модем пойдёт мимо VPN, и защита это не перекроет."
+    done
+    ks_warn_foreign_ppp
+
     # 10. never-default
     for i in "${!KS_VPN_UUIDS[@]}"; do
         never=$(timeout 10 nmcli -g ipv4.never-default connection show "${KS_VPN_UUIDS[i]}" 2>/dev/null) || never=""
@@ -1559,8 +1685,8 @@ setup_print_plan() {
     if [[ $ALLOW_LAN != yes ]]; then
         ks_say "  • при включённой защите домашняя сеть (принтер, роутер) будет недоступна"
     fi
-    if [[ $ALLOW_INBOUND != yes ]]; then
-        ks_say "  • при включённой защите ответы на входящие подключения будут запрещены"
+    if [[ $ALLOW_INBOUND == yes ]]; then
+        ks_say "  • при включённой защите ответы на подключения из интернета будут идти мимо VPN"
     fi
     if [[ $BLOCK_FORWARD != yes ]]; then
         ks_say "  • трафик контейнеров и виртуальных машин не будет блокироваться"
@@ -1617,7 +1743,7 @@ setup_install() {
         fi
         after=$(ks_unit_state nftables.service)
         if [[ $(systemctl is-active nftables.service 2>/dev/null) == active && $before_active != active ]]; then
-            ks_warn "Пакет nftables запустил свою службу nftables.service — проверьте, что интернет работает."
+            ks_warn "Пакет nftables запустил свою службу nftables.service. Она могла сбросить правила файрвола UFW. Если UFW у вас включён, верните его правила командой: sudo ufw reload"
         fi
         if [[ $after == enabled && $before != enabled ]]; then
             ks_log INFO "пакет включил nftables.service — возвращаю как было"
@@ -1665,6 +1791,7 @@ setup_main() {
             -y|--yes) SETUP_YES=1 ;;
             --no-lan) ALLOW_LAN=no ;;
             --no-inbound) ALLOW_INBOUND=no ;;
+            --allow-inbound) ALLOW_INBOUND=yes ;;
             --no-block-forward) BLOCK_FORWARD=no ;;
             -h|--help) setup_usage; return 0 ;;
             *)

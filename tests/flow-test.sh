@@ -24,7 +24,9 @@ MOCK="$SB/mock"
 STATE="$SB/state"
 ETC="$SB/etc"
 PROJ="$SB/моя папка/kill switch"
-mkdir -p "$MOCK" "$STATE" "$ETC/systemd/system" "$PROJ"
+SYSNET="$SB/sysnet"
+mkdir -p "$MOCK" "$STATE" "$ETC/systemd/system" "$PROJ" "$SYSNET/eth0"
+echo 1 >"$SYSNET/eth0/type"   # 1 = Ethernet, 512 = ppp
 
 # ---------------- заглушки ----------------
 cat >"$MOCK/systemctl" <<EOF
@@ -98,6 +100,9 @@ case $args in
     "-t -f UUID,STATE connection show --active")
         [[ -e $S/vpn-up ]] && echo "$U1:activated"
         echo "$U3:activated" ;;
+    "-t -f TYPE connection show --active")
+        [[ -e $S/vpn-up ]] && echo "vpn"
+        echo "802-3-ethernet" ;;
     "-t -f NAME,TYPE,DEVICE connection show --active")
         [[ -e $S/vpn-up ]] && echo "Office:vpn:ppp0"
         echo "Wired connection 1:802-3-ethernet:eth0" ;;
@@ -118,9 +123,11 @@ sed -e "s|PATH=/usr/local/sbin:|PATH=$MOCK:/usr/local/sbin:|" \
     -e "s|^RULES_DIR=\"/etc/vpn-killswitch\"|RULES_DIR=\"$ETC/vpn-killswitch\"|" \
     -e "s|^RULES_FILE=\"/etc/vpn-killswitch/rules.nft\"|RULES_FILE=\"$ETC/vpn-killswitch/rules.nft\"|" \
     -e "s|^UNIT_FILE=\"/etc/systemd/system/vpn-killswitch.service\"|UNIT_FILE=\"$ETC/systemd/system/vpn-killswitch.service\"|" \
+    -e "s|^KS_SYS_NET=\"/sys/class/net\"|KS_SYS_NET=\"$SYSNET\"|" \
     "$SRC" >"$PROJ/setup.sh"
 chmod +x "$PROJ/setup.sh"
 grep -q "RULES_DIR=\"$ETC" "$PROJ/setup.sh" || { echo "подмена путей не сработала"; exit 1; }
+grep -q "KS_SYS_NET=\"$SYSNET" "$PROJ/setup.sh" || { echo "подмена KS_SYS_NET не сработала"; exit 1; }
 
 # ---------------- помощники ----------------
 PASS=0; FAIL=0
@@ -177,6 +184,7 @@ check "setup: сообщение Готово" has "Готово. Работа �
 check "setup: предупреждений об OpenVPN нет" bash -c '! grep -q OpenVPN <<<"$1"' _ "$OUT"
 for f in on off uninstall; do
     check "setup: $f 0755" [ "$(stat -c %a "$PROJ/$f")" = 755 ]
+    check "setup: $f root:root" [ "$(stat -c %u:%g "$PROJ/$f")" = 0:0 ]
 done
 check "setup: backup 0700" [ "$(stat -c %a "$PROJ/backup")" = 700 ]
 check "setup: юнит создан" [ -f "$ETC/systemd/system/vpn-killswitch.service" ]
@@ -186,6 +194,19 @@ check "setup: манифест с TAB" grep -qP '^FILE_CREATED\t' "$PROJ/backup/
 check "setup: uninstall первым в манифесте" bash -c 'grep FILE_CREATED "$1" | head -1 | grep -q "/uninstall$"' _ "$PROJ/backup/manifest"
 check "setup: ExecStart с путём nft" grep -q "^ExecStart=$(command -v nft) -f " "$ETC/systemd/system/vpn-killswitch.service"
 for f in on off uninstall; do check "bash -n $f" bash -n "$PROJ/$f"; done
+UNITF="$ETC/systemd/system/vpn-killswitch.service"
+check "setup: юнит перечитывает правила вслед за nftables (reload)" grep -q "^ReloadPropagatedFrom=nftables.service$" "$UNITF"
+check "setup: у юнита есть ExecReload с путём nft" grep -q "^ExecReload=$(command -v nft) -f " "$UNITF"
+check "setup: в on по умолчанию ALLOW_INBOUND=no" grep -q "^ALLOW_INBOUND=no" "$PROJ/on"
+check "setup: предупреждения про IPsec нет (он включён)" bash -c '! grep -q "без шифрования" <<<"$1"' _ "$OUT"
+check "setup: предупреждения про чужое ppp нет" bash -c '! grep -q "Соединений вида ppp" <<<"$1"' _ "$OUT"
+if command -v shellcheck >/dev/null 2>&1; then
+    for f in on off uninstall; do
+        check "shellcheck $f" shellcheck -S warning "$PROJ/$f"
+    done
+else
+    echo "SKIP  shellcheck не установлен — сгенерированные скрипты не проверены"
+fi
 
 echo "== setup повторно"
 run "$PROJ/setup.sh" -y
@@ -203,9 +224,20 @@ check "on: сервер в правилах" grep -q "203.0.113.5" "$ETC/vpn-kil
 check "on: OpenVPN-сервер не в правилах" bash -c '! grep -q 198.51.100.77 "$1"' _ "$ETC/vpn-killswitch/rules.nft"
 check "on: посторонняя таблица на месте" bash -c "nft list table inet other_fw >/dev/null"
 check "on: нет временных файлов" [ -z "$(ls -A "$ETC/vpn-killswitch" | grep -v '^rules.nft$')" ]
+check "on: к VPN-серверу только порты VPN" grep -q "ip daddr @vpn_servers udp dport { 500, 4500, 1701 } accept" "$ETC/vpn-killswitch/rules.nft"
+check "on: к VPN-серверу нет правила «всё разрешено»" bash -c '! grep -qE "ip daddr @vpn_servers accept" "$1"' _ "$ETC/vpn-killswitch/rules.nft"
+check "on: нет ответов на входящие по умолчанию" bash -c '! grep -q "ct direction reply" "$1"' _ "$ETC/vpn-killswitch/rules.nft"
+
+echo "== on: чужое соединение ppp при выключенном VPN → предупреждение"
+mkdir -p "$SYSNET/ppp9"; echo 512 >"$SYSNET/ppp9/type"
+run "$PROJ/on"
+check "чужое ppp: код 0" [ "$RC" = 0 ]
+check "чужое ppp: предупреждение" has "Соединений вида ppp (ppp9) больше"
+rm -rf "$SYSNET/ppp9"
 
 echo "== on повторно (VPN включён)"
 touch "$STATE/vpn-up"
+mkdir -p "$SYSNET/ppp0"; echo 512 >"$SYSNET/ppp0/type"   # туннель VPN
 T1=$(nft list table inet vpn_killswitch)
 run "$PROJ/on"
 check "on повторно: код 0" [ "$RC" = 0 ]; [ "$RC" = 0 ] || show
@@ -217,6 +249,8 @@ echo two >"$STATE/nm-mode"
 run "$PROJ/on"
 check "on (2 L2TP): код 0" [ "$RC" = 0 ]
 check "on (2 L2TP): оба сервера" bash -c 'nft list set inet vpn_killswitch vpn_servers | grep -q 198.51.100.77 && nft list set inet vpn_killswitch vpn_servers | grep -q 203.0.113.5'
+check "on (2 L2TP): предупреждение про VPN без IPsec" has "«Second» работает без шифрования"
+check "on (2 L2TP): ppp0 VPN не считается чужим" bash -c '! grep -q "Соединений вида ppp" <<<"$1"' _ "$OUT"
 echo normal >"$STATE/nm-mode"
 run "$PROJ/on"
 T1=$(nft list table inet vpn_killswitch)
@@ -308,6 +342,20 @@ run "$PROJ/setup.sh" -y
 check "setup после uninstall: код 0" [ "$RC" = 0 ]
 run "$PROJ/uninstall" -y
 check "второй uninstall: код 0" [ "$RC" = 0 ]
+
+echo "== защита от подмены файла ссылкой (ks_fd_check)"
+echo keep >"$SB/victim"
+ln -s "$SB/victim" "$SB/link"
+: >"$SB/plain"
+fdcheck() {  # ПУТЬ: открыть дозаписью и проверить, как это делает журнал
+    bash -c 'source "$1"; exec {fd}>>"$2"; ks_fd_check "$fd" "$2"' _ "$PROJ/setup.sh" "$1"
+}
+nfdcheck() { ! fdcheck "$1" >/dev/null; }
+check "ks_fd_check: обычный пустой файл принят" [ "$(fdcheck "$(readlink -f "$SB")/plain")" = "0|0" ]
+check "ks_fd_check: файл через ссылку отвергнут" nfdcheck "$SB/link"
+mkdir -p "$SB/realdir"; : >"$SB/realdir/f"; ln -s "$SB/realdir" "$SB/linkdir"
+check "ks_fd_check: файл в подменённой папке отвергнут" nfdcheck "$SB/linkdir/f"
+check "ks_fd_check: в файл-жертву ничего не дописано" [ "$(cat "$SB/victim")" = keep ]
 
 echo "== журнал"
 check "журнал: нет секретов" bash -c '! grep -rqiE "secretuser|otheruser|SECRETPSK|password|psk|ipsec-enabled" "$1"' _ "$PROJ/logs"
