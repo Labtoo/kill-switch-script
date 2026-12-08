@@ -11,7 +11,7 @@
 #   ./setup.sh --check    только проверки и план, ничего не меняет
 #   ./setup.sh -y         без вопросов
 #
-# Работа интернета во время установки не меняется. Подробности — SPEC.md.
+# Работа интернета во время установки не меняется. Как всё устроено — docs/DESIGN.md.
 
 set -euo pipefail
 umask 022
@@ -54,7 +54,7 @@ KS_STATE_FULL_AFTER=0
 KS_WAS_ON=0
 KS_TMPFILES=()
 
-# Текст аварийного восстановления (раздел 11 спецификации).
+# Текст аварийного восстановления (docs/DESIGN.md, раздел 11).
 ks_emergency_text() {
     cat <<'EOT'
 Вернуть обычный интернет вручную:
@@ -705,7 +705,7 @@ ks_vpn_connected_names() {
     return 0
 }
 
-# Файл правил nftables (раздел 6). Аргументы — IPv4-адреса серверов.
+# Файл правил nftables (docs/DESIGN.md, раздел 6). Аргументы — IPv4-адреса серверов.
 # Учитывает ALLOW_LAN, ALLOW_INBOUND, BLOCK_FORWARD.
 ks_gen_rules() {
     local servers lan4 lan6

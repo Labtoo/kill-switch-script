@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# netns-test.sh - behaviour tests for the VPN kill-switch nftables rules (SPEC sections 6, 13).
+# netns-test.sh - behaviour tests for the VPN kill-switch nftables rules (docs/DESIGN.md section 6, tests/README.md).
 #
 #   tests/netns-test.sh RULES_FILE [--no-lan] [--allow-inbound] [--no-block-forward]
 #                                  [--experiment] [-v]
@@ -24,7 +24,7 @@
 #   ctr ns: c-eth0 172.17.0.2 ----+              ppp0), 2001:db8:ffff::1 (v6 internet)
 #           fd17::2 (container, forwarded by host)
 #
-# XFAIL = known, documented limitation (SPEC section 6), does not fail the run.
+# XFAIL = known, documented limitation (docs/DESIGN.md section 6.2), does not fail the run.
 # Exit code: 0 no FAIL (WARN/XFAIL allowed), 1 at least one FAIL, 2 usage/environment error.
 set -u -o pipefail
 
