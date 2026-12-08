@@ -53,6 +53,11 @@ KS_NO_DETAILS=0
 KS_STATE_FULL_AFTER=0
 KS_WAS_ON=0
 KS_TMPFILES=()
+# Общий код вставлен во все скрипты, а эти переменные читает не каждый:
+# KS_WAS_ON — off; KS_LAST_OUT — on и setup; UNIT_FILE — on, uninstall и setup.
+# Пустая команда «читает» их, чтобы shellcheck не считал их лишними (SC2034)
+# в остальных скриптах. На работу не влияет.
+: "$KS_WAS_ON" "$KS_LAST_OUT" "$UNIT_FILE"
 
 # Текст аварийного восстановления (docs/DESIGN.md, раздел 11).
 ks_emergency_text() {
